@@ -31,53 +31,47 @@ public abstract class LivingEntityMixin {
      * БОНУС ЗАЩИТЫ ОТ КОЛЬЧУГИ — ПОСТ-ОБРАБОТКА УРОНА
      * =====================================================================
      *
-     * actuallyHurt(DamageSource, float) вызывается, когда основная броня
-     * и зачарования (Protection и т.п.) уже отработали — здесь float
-     * amount это именно тот урон, который "прошёл сквозь основную
-     * броню", как и описано в задаче. Снимаем с него ещё процент
-     * от надетых деталей кольчуги.
+     * По декомпилированному actuallyHurt():
      *
-     * @ModifyVariable требует, чтобы у хендлера параметром была
-     * ТОЛЬКО изменяемая переменная — попытка захватить ещё и
-     * DamageSource вторым параметром не подходит под ожидаемую
-     * сигнатуру.
+     *   protected void actuallyHurt(ServerLevel level, DamageSource source, float dmg) {
+     *       if (!this.isInvulnerableTo(level, source)) {
+     *           dmg = this.getDamageAfterArmorAbsorb(source, dmg);   // STORE #0
+     *           dmg = this.getDamageAfterMagicAbsorb(source, dmg);   // STORE #1  ← наша точка
+     *           float originalDamage = dmg;
+     *           dmg = Math.max(dmg - this.getAbsorptionAmount(), 0.0F);
+     *           ...
+     *           this.setHealth(this.getHealth() - dmg);
+     *       }
+     *   }
      *
-     * Первая попытка чинить это через отдельный @Inject на внешнем
-     * методе hurt(DamageSource, float) не сработала — в вашей 26.1
-     * такого метода с этим именем нет (судя по тому, что
-     * dropAllDeathLoot() у вас уже принимает ServerLevel первым
-     * параметром, внешний метод получения урона тоже наверняка
-     * называется иначе, например hurtServer(ServerLevel, ...)).
+     * Именно после второй перезаписи dmg (после брони И зачарований,
+     * но до absorption-сердец) урон соответствует формулировке из ТЗ
+     * "урон, прошедший сквозь основную броню". Раньше здесь стоял
+     * @At("HEAD") — это была ошибка: на HEAD dmg ещё СЫРОЙ, до какой-
+     * либо обработки бронёй, поэтому ничего не срабатывало на
+     * ожидаемом этапе (и вдобавок сигнатура была 2-параметрической,
+     * без ServerLevel, которого тоже не было — отсюда и "не резолвится
+     * метод hurt" на предыдущем шаге, когда я пытался цеплять внешний
+     * метод по имени).
      *
-     * Вместо того чтобы гадать имя внешнего метода ещё раз, вообще
-     * не трогаем его. DamageSource и float — это ДВА СОБСТВЕННЫХ
-     * параметра actuallyHurt (тот факт, что по нему не было ошибки,
-     * подтверждает, что метод с этим именем точно существует).
-     * Поэтому вешаем на actuallyHurt два независимых @ModifyVariable:
-     * один типа DamageSource, который ничего не меняет и просто
-     * запоминает значение в поле, и второй типа float, который его
-     * читает и модифицирует урон. Каждый по отдельности соответствует
-     * правилу "один параметр — один тип" для @ModifyVariable.
-     *
-     * ВАЖНО про порядок: оба инъектора одного типа (@ModifyVariable)
-     * на одной и той же точке (HEAD одного метода) — при равном
-     * приоритете Mixin применяет их в порядке объявления в классе,
-     * поэтому "чтение" DamageSource объявлено ВЫШЕ "изменения" float
-     * и должно отрабатывать первым. Если на тестах увидите, что
-     * BYPASSES_ARMOR не срабатывает (кольчуга снижает урон от голода
-     * и т.п.), это будет означать обратный порядок — дайте знать,
-     * поменяем механизм на @Redirect.
+     * @At(value = "STORE", ordinal = 1) — второе (считая с нуля)
+     * присваивание переменной dmg в методе.
      */
 
     @Unique
     private DamageSource chainmailUnderArmor$currentDamageSource;
 
-    @ModifyVariable(method = "actuallyHurt", at = @At("HEAD"), argsOnly = true)
+    @ModifyVariable(
+            method = "actuallyHurt",
+            at = @At(value = "STORE", ordinal = 1),
+            argsOnly = true
+    )
     private DamageSource chainmailUnderArmor$captureDamageSource(DamageSource source) {
+
         this.chainmailUnderArmor$currentDamageSource = source;
 
-        // ВРЕМЕННО: подтверждает, что actuallyHurt() вообще вызывается
-        // и что этот @ModifyVariable отрабатывает. Уберите после диагностики.
+        // ВРЕМЕННО: подтверждает, что эта точка вообще достигается.
+        // Уберите после диагностики.
         ChainmailUnderArmor.LOGGER.info(
                 "[DEBUG] captureDamageSource fired, source={}", source
         );
@@ -85,20 +79,23 @@ public abstract class LivingEntityMixin {
         return source;
     }
 
-    @ModifyVariable(method = "actuallyHurt", at = @At("HEAD"), argsOnly = true)
-    private float chainmailUnderArmor$reduceDamageAfterArmor(float amount) {
+    @ModifyVariable(
+            method = "actuallyHurt",
+            at = @At(value = "STORE", ordinal = 1)
+    )
+    private float chainmailUnderArmor$reduceDamageAfterArmor(float dmg) {
 
         LivingEntity entity = (LivingEntity) (Object) this;
 
         // ВРЕМЕННО. Уберите после диагностики.
         ChainmailUnderArmor.LOGGER.info(
-                "[DEBUG] reduceDamageAfterArmor fired, entity={}, amount={}",
-                entity, amount
+                "[DEBUG] reduceDamageAfterArmor fired, entity={}, dmg={}",
+                entity, dmg
         );
 
         if (!(entity instanceof Player player)) {
             ChainmailUnderArmor.LOGGER.info("[DEBUG] not a player, skipping");
-            return amount;
+            return dmg;
         }
 
         DamageSource source = this.chainmailUnderArmor$currentDamageSource;
@@ -113,12 +110,12 @@ public abstract class LivingEntityMixin {
             // Если урон в принципе не проходит через броню (голод,
             // /kill, и т.п.), кольчуге тоже нечего снимать.
             ChainmailUnderArmor.LOGGER.info("[DEBUG] bypasses armor, skipping");
-            return amount;
+            return dmg;
         }
 
         if (!player.hasAttached(ModAttachments.CHAINMAIL)) {
             ChainmailUnderArmor.LOGGER.info("[DEBUG] no chainmail attached, skipping");
-            return amount;
+            return dmg;
         }
 
         double reductionFraction = ChainmailAttributes.getDamageReductionFraction(player);
@@ -129,19 +126,19 @@ public abstract class LivingEntityMixin {
         );
 
         if (reductionFraction <= 0.0) {
-            return amount;
+            return dmg;
         }
 
-        float reduced = (float) (amount * (1.0 - reductionFraction));
+        float reduced = (float) (dmg * (1.0 - reductionFraction));
 
         // ТЗ: кольчуга не может опустить урон ниже 1 — но и не
         // поднимает его до 1, если он изначально был меньше
         // (не превращаем царапину в полноценный удар).
-        float result = Math.min(amount, Math.max(1.0F, reduced));
+        float result = Math.min(dmg, Math.max(1.0F, reduced));
 
         // ВРЕМЕННО. Уберите после диагностики.
         ChainmailUnderArmor.LOGGER.info(
-                "[DEBUG] amount {} -> {}", amount, result
+                "[DEBUG] dmg {} -> {}", dmg, result
         );
 
         return result;
